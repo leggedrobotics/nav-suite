@@ -46,6 +46,8 @@ Fixed
 - Fixed the spawn height of sampled points to include the robot spawn buffer.
 - Fixed the semantic-cost mask hook of :class:`nav_suite.terrain_analysis.TerrainAnalysis` so that subclasses can
   override it.
+- Fixed the free-space point filter of :class:`nav_suite.terrain_analysis.TerrainAnalysis` to skip the drop and
+  semantic-cost filters when no height-difference threshold or semantic cost mapping is configured.
 
 
 0.2.5 (2025-08-13)

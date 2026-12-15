@@ -1548,8 +1548,9 @@ class TerrainAnalysis:
         """Reduce amount of points in the free space"""
         # get subset of points with large clearance
         points_clearance, _ = self._point_filter_wall_closeness(points, self.robot_buffer_path * 2)
-        points_clearance, _ = self._point_filter_drop_closeness(points_clearance, self.robot_buffer_path * 2)
-        if self.cfg.semantic_point_filter:
+        if self.cfg.height_diff_threshold is not None:
+            points_clearance, _ = self._point_filter_drop_closeness(points_clearance, self.robot_buffer_path * 2)
+        if self.semantic_costs is not None and self.cfg.semantic_point_filter:
             points_clearance, _ = self._point_filter_semantic_cost(
                 points_clearance, sem_distance=self.robot_buffer_path * 2
             )

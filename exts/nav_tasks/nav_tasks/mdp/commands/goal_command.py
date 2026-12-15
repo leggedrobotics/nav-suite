@@ -104,6 +104,10 @@ class GoalCommand(GoalCommandBaseTerm):
             if self.cfg.track_full_subgoals_path:
                 self._all_indices = torch.arange(self.num_envs, device=self.device)
 
+        # -- distance to goal and closest distance reached so far (used by progress-based subgoal updates)
+        self.distance_to_goal = torch.zeros(self.num_envs, device=self.device)
+        self.closes_distance_to_goal = torch.ones(self.num_envs, device=self.device) * float("inf")
+
         # init trajectory sampling object
         if self.cfg.subterrain_sampling and self._env.scene.terrain.cfg.terrain_type == "usd":
             # execute a terrain analysis for each subterrain
@@ -591,6 +595,11 @@ class GoalCommand(GoalCommandBaseTerm):
             self.pos_command_w[env_ids, 0] - self.pos_spawn_w[env_ids, 0],
         )
         self.heading_command_w[env_ids] = self.heading_spawn_w[env_ids]
+
+        # reset distance tracking for progress-based subgoal updates
+        self.closes_distance_to_goal[env_ids] = torch.norm(
+            self.pos_spawn_w[env_ids] - self.pos_command_w[env_ids], dim=1
+        )
 
         # Update path length buffer
         self.path_length_command[env_ids] = sample[:, 6].to(self._env.device)

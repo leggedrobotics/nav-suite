@@ -42,6 +42,8 @@ Fixed
 - :class:`nav_tasks.mdp.FixGoalCommand` restarts its sample only on the initial reset.
 - Fixed the debug visualization of the goal line.
 - :mod:`nav_tasks.mdp` imports on Isaac Lab versions without ``MultiMeshRayCaster`` (e.g. v2.1.1).
+- :class:`nav_tasks.mdp.GoalCommand` initializes and resets the closest distance to the goal, which its command
+  update uses.
 
 
 0.3.12 (2025-08-23)
