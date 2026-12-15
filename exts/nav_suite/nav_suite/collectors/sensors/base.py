@@ -15,6 +15,19 @@ if TYPE_CHECKING:
     from .base_cfg import SensorBaseCfg
 
 
+class ManagerBasedEnvDummy:
+    def __init__(self, scene: InteractiveScene):
+        self.scene = scene
+
+    @property
+    def num_envs(self):
+        return self.scene.num_envs
+
+    @property
+    def device(self):
+        return self.scene.device
+
+
 class SensorBase(ABC):
     """Base class for data extraction logic of sensor data.
 

@@ -18,6 +18,8 @@ from isaaclab.markers.config import GREEN_ARROW_X_MARKER_CFG
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
 
+from nav_suite.terrain_analysis import TerrainAnalysis, TerrainAnalysisSingleton
+
 from .sensor_data_sampling_cfg import SensorDataSamplingCfg
 
 
@@ -38,9 +40,11 @@ class SensorDataSampling:
             hasattr(self.cfg.terrain_analysis.class_type, "instance")
             and self.cfg.terrain_analysis.class_type.instance() is not None
         ):
-            self.terrain_analyser = self.cfg.terrain_analysis.class_type.instance()
+            self.terrain_analyser: TerrainAnalysisSingleton = self.cfg.terrain_analysis.class_type.instance()
         else:
-            self.terrain_analyser = self.cfg.terrain_analysis.class_type(self.cfg.terrain_analysis, scene=self.scene)
+            self.terrain_analyser: TerrainAnalysis | TerrainAnalysisSingleton = self.cfg.terrain_analysis.class_type(
+                self.cfg.terrain_analysis, scene=self.scene
+            )
 
         # init the sensor data handlers
         self.sensor_data_handlers = [
@@ -196,54 +200,77 @@ class SensorDataSampling:
             # overwrite the mesh dimensions to influence where the sampling is done
             self.terrain_analyser.reset_graph()
             self.terrain_analyser._mesh_dimensions = slice_bounding_box
-            self.terrain_analyser.analyse()
+            self.terrain_analyser.analyse(self.cfg.construct_graph)
         elif not self.terrain_analyser.complete:
-            self.terrain_analyser.analyse()
+            self.terrain_analyser.analyse(self.cfg.construct_graph)
 
         # set seed
         random.seed(seed)
         omni.log.info(f"Start sampling {nbr_samples} sample points for map part {slice_bounding_box_str}.")
 
-        # samples are organized in [point_idx, neighbor_idx, distance]
-        # sample from each point the neighbor with the largest distance
-        nbr_samples_per_point = int(np.ceil(nbr_samples / self.terrain_analyser.points.shape[0]).item())
-        sample_locations = torch.zeros((nbr_samples_per_point * self.terrain_analyser.points.shape[0], 2))
-        sample_locations_count = 0
-        curr_point_idx = 0
-        while sample_locations_count < nbr_samples:
-            # get samples
-            sample_idx = self.terrain_analyser.samples[:, 0] == curr_point_idx
-            sample_idx_select = torch.randperm(sample_idx.sum())[:nbr_samples_per_point]
-            sample_locations[sample_locations_count : sample_locations_count + sample_idx_select.shape[0]] = (
-                self.terrain_analyser.samples[sample_idx][sample_idx_select, :2]
+        if self.cfg.construct_graph:
+            # samples are organized in [point_idx, neighbor_idx, distance]
+            # sample from each point the neighbor with the largest distance
+            nbr_samples_per_point = int(np.ceil(nbr_samples / self.terrain_analyser.points.shape[0]).item())
+            sample_locations = torch.zeros((nbr_samples_per_point * self.terrain_analyser.points.shape[0], 2))
+            sample_locations_count = 0
+            curr_point_idx = 0
+            while sample_locations_count < nbr_samples:
+                # get samples
+                sample_idx = self.terrain_analyser.samples[:, 0] == curr_point_idx
+                sample_idx_select = torch.randperm(sample_idx.sum())[:nbr_samples_per_point]
+                sample_locations[sample_locations_count : sample_locations_count + sample_idx_select.shape[0]] = (
+                    self.terrain_analyser.samples[sample_idx][sample_idx_select, :2]
+                )
+                sample_locations_count += sample_idx_select.shape[0]
+                curr_point_idx += 1
+                # reset point index if all points are sampled
+                if curr_point_idx >= self.terrain_analyser.points.shape[0]:
+                    curr_point_idx = 0
+
+            sample_locations = sample_locations[:sample_locations_count].type(torch.int64)
+
+            # get the z angle of the neighbor that is closest to the origin point
+            neighbor_direction = (
+                self.terrain_analyser.points[sample_locations[:, 0]]
+                - self.terrain_analyser.points[sample_locations[:, 1]]
             )
-            sample_locations_count += sample_idx_select.shape[0]
-            curr_point_idx += 1
-            # reset point index if all points are sampled
-            if curr_point_idx >= self.terrain_analyser.points.shape[0]:
-                curr_point_idx = 0
+            z_angles = torch.atan2(neighbor_direction[:, 1], neighbor_direction[:, 0]).to("cpu")
 
-        sample_locations = sample_locations[:sample_locations_count].type(torch.int64)
+            # vary the rotation of the forward and horizontal axis (in camera frame) as a uniform distribution within the limits
+            x_angles = math_utils.sample_uniform(
+                self.cfg.x_angle_range[0], self.cfg.x_angle_range[1], sample_locations_count, device="cpu"
+            )
+            y_angles = math_utils.sample_uniform(
+                self.cfg.y_angle_range[0], self.cfg.y_angle_range[1], sample_locations_count, device="cpu"
+            )
+            x_angles = torch.deg2rad(x_angles)
+            y_angles = torch.deg2rad(y_angles)
 
-        # get the z angle of the neighbor that is closest to the origin point
-        neighbor_direction = (
-            self.terrain_analyser.points[sample_locations[:, 0]] - self.terrain_analyser.points[sample_locations[:, 1]]
-        )
-        z_angles = torch.atan2(neighbor_direction[:, 1], neighbor_direction[:, 0]).to("cpu")
+            samples = torch.zeros((sample_locations_count, 7))
+            samples[:, :3] = self.terrain_analyser.points[sample_locations[:, 0]]
+            samples[:, 3:] = math_utils.quat_from_euler_xyz(x_angles, y_angles, z_angles)
 
-        # vary the rotation of the forward and horizontal axis (in camera frame) as a uniform distribution within the limits
-        x_angles = math_utils.sample_uniform(
-            self.cfg.x_angle_range[0], self.cfg.x_angle_range[1], sample_locations_count, device="cpu"
-        )
-        y_angles = math_utils.sample_uniform(
-            self.cfg.y_angle_range[0], self.cfg.y_angle_range[1], sample_locations_count, device="cpu"
-        )
-        x_angles = torch.deg2rad(x_angles)
-        y_angles = torch.deg2rad(y_angles)
+        else:
+            sample_locations_count = min(nbr_samples, self.terrain_analyser.points.shape[0])
+            samples = torch.zeros((sample_locations_count, 7))
+            samples[:, :3] = self.terrain_analyser.points[
+                torch.randperm(self.terrain_analyser.points.shape[0])[:sample_locations_count]
+            ]
+            # create a random orientation for the samples
+            x_angles = math_utils.sample_uniform(
+                self.cfg.x_angle_range[0], self.cfg.x_angle_range[1], sample_locations_count, device="cpu"
+            )
+            y_angles = math_utils.sample_uniform(
+                self.cfg.y_angle_range[0], self.cfg.y_angle_range[1], sample_locations_count, device="cpu"
+            )
+            z_angles = math_utils.sample_uniform(-torch.pi, torch.pi, sample_locations_count, device="cpu")
+            samples[:, 3:] = math_utils.quat_from_euler_xyz(torch.deg2rad(x_angles), torch.deg2rad(y_angles), z_angles)
 
-        samples = torch.zeros((sample_locations_count, 7))
-        samples[:, :3] = self.terrain_analyser.points[sample_locations[:, 0]]
-        samples[:, 3:] = math_utils.quat_from_euler_xyz(x_angles, y_angles, z_angles)
+        if self.cfg.height_randomization is not None:
+            samples[:, 2] += math_utils.sample_uniform(
+                self.cfg.height_randomization[0], self.cfg.height_randomization[1], sample_locations_count, device="cpu"
+            )
 
         omni.log.info(f"Sampled {sample_locations_count} sample points for map part {slice_bounding_box_str}.")
 

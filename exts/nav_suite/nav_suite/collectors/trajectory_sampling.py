@@ -5,17 +5,20 @@
 
 from __future__ import annotations
 
-import itertools
-import math
 import os
 import pickle
 import random
+import time
 import torch
+from typing import TYPE_CHECKING, Literal
 
 import omni.log
 from isaaclab.scene import InteractiveScene
 
 from .trajectory_sampling_cfg import TrajectorySamplingCfg
+
+if TYPE_CHECKING:
+    from nav_suite.terrain_analysis import TerrainAnalysis, TerrainAnalysisSingleton
 
 
 class TrajectorySampling:
@@ -24,7 +27,15 @@ class TrajectorySampling:
         self.cfg = cfg
         self.scene = scene
 
-    def sample_paths(self, num_paths, min_path_length, max_path_length, seed: int = 1) -> torch.Tensor:
+    def sample_paths(
+        self,
+        num_paths,
+        min_path_length,
+        max_path_length,
+        return_intermediate_points: bool = False,
+        max_number_of_intermediate_points: int = 15,
+        seed: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
         Sample Trajectories over the entire terrain.
 
@@ -32,11 +43,14 @@ class TrajectorySampling:
             num_paths: Number of paths to sample per terrain.
             min_path_length: Minimum path length.
             max_path_length: Maximum path length.
+            return_intermediate_points: Whether to return the intermediate points.
+            max_number_of_intermediate_points: Maximum number of intermediate points to return.
             seed: Random seed.
-            filter_target_within_terrain: If True, the target point will be within the same terrain as the start point.
 
         Returns:
-            A tensor of shape [num_paths, 7] containing the sampled paths.
+            A tuple containing:
+                - A tensor of shape [num_paths, 7] containing the sampled paths.
+                - A tensor of shape [num_paths, max_number_of_intermediate_points, 3] containing the intermediate points.
         """
 
         # load paths if they exist
@@ -49,7 +63,11 @@ class TrajectorySampling:
                 omni.log.info(
                     f"Loaded {num_paths} with [{min_path_length},{max_path_length}] length generated with seed {seed}."
                 )
-                return saved_paths
+                saved_intermediate_points = None
+                if return_intermediate_points:
+                    with open(filename.replace(".pkl", "_intermediate_points.pkl"), "rb") as f:
+                        saved_intermediate_points = pickle.load(f)
+                return saved_paths, saved_intermediate_points
 
         # analyse terrain if not done yet
         if not hasattr(self, "terrain_analyser"):
@@ -73,6 +91,9 @@ class TrajectorySampling:
         within_length = (self.terrain_analyser.samples[:, 2] > min_path_length) & (
             self.terrain_analyser.samples[:, 2] <= max_path_length
         )
+
+        # only keep the samples whose start point offers enough free space to spawn the robot
+        within_length &= self.terrain_analyser.spawn_valid_mask[self.terrain_analyser.samples[:, 0].long()]
 
         # apply the within_length filter first
         filtered_samples = self.terrain_analyser.samples[within_length]
@@ -98,14 +119,44 @@ class TrajectorySampling:
         data[:, 3:6] = self.terrain_analyser.points[selected_samples[:, 1].type(torch.int64)]
         data[:, 6] = selected_samples[:, 2]
 
+        intermediate_points = None
+        if return_intermediate_points:
+            intermediate_points = torch.zeros((selected_samples.shape[0], max_number_of_intermediate_points, 3))
+            start_time = time.perf_counter()
+            for curr_sample_idx in range(selected_samples.shape[0]):
+                curr_intermediate_points = self.terrain_analyser.compute_intermediate_points(
+                    int(selected_samples[curr_sample_idx, 0]),
+                    int(selected_samples[curr_sample_idx, 1]),
+                    return_ids=False,
+                )
+                if len(curr_intermediate_points) > max_number_of_intermediate_points:
+                    curr_intermediate_points_idx = torch.randperm(curr_intermediate_points.shape[0])[
+                        :max_number_of_intermediate_points
+                    ]
+                    curr_intermediate_points_idx = curr_intermediate_points_idx.sort()[0]
+                    intermediate_points[curr_sample_idx] = curr_intermediate_points[curr_intermediate_points_idx]
+                else:
+                    intermediate_points[curr_sample_idx, : len(curr_intermediate_points)] = curr_intermediate_points
+                    intermediate_points[curr_sample_idx, len(curr_intermediate_points) :] = data[
+                        curr_sample_idx, 3:6
+                    ].repeat(max_number_of_intermediate_points - len(curr_intermediate_points), 1)
+            elapsed = time.perf_counter() - start_time
+            omni.log.info(
+                f"compute_intermediate_points loop: {elapsed:.3f}s for {selected_samples.shape[0]} samples"
+                f" ({elapsed / selected_samples.shape[0] * 1000:.2f}ms per sample)"
+            )
+
         # save data as pickle
         if self.cfg.enable_saved_paths_loading:
             filename = self._get_save_path_trajectories(seed, num_paths, min_path_length, max_path_length)
             with open(filename, "wb") as f:
                 pickle.dump(data, f)
+            if return_intermediate_points:
+                with open(filename.replace(".pkl", "_intermediate_points.pkl"), "wb") as f:
+                    pickle.dump(intermediate_points, f)
 
         # define start points
-        return data
+        return data, intermediate_points
 
     def sample_paths_by_terrain(
         self,
@@ -115,6 +166,8 @@ class TrajectorySampling:
         seed: int = 1,
         filter_target_within_terrain: bool = True,
         terrain_level_sampling: bool = False,
+        level_axes: Literal["row", "col"] = "row",
+        return_intermediate_points: bool = False,
     ) -> torch.Tensor:
         """
         Sample Trajectories by subterrains.
@@ -126,9 +179,13 @@ class TrajectorySampling:
             seed: Random seed.
             filter_target_within_terrain: If True, the target point will be within the same terrain as the start point.
             terrain_level_sampling: If True, num_paths paths will be sampled for each terrain level instead of num_paths paths for the entire terrain.
+            level_axes: The axis along which the terrain levels are sampled, can be "row" or "col".
+            return_intermediate_points: Whether to return the intermediate points.
 
         Returns:
-            A tensor of shape [row, col, num_paths, 7] containing the sampled paths.
+            A tuple containing:
+                - A tensor of shape [row, col, num_paths, 7] containing the sampled paths.
+                - A tensor of shape [row, col, num_paths, max_number_of_intermediate_points, 3] containing the intermediate points.
         """
 
         # load paths if they exist
@@ -146,11 +203,15 @@ class TrajectorySampling:
                         f"Loaded {num_paths} with [{min_path_length},{max_path_length}] length generated with"
                         f" seed {seed}."
                     )
-                    return saved_paths
+                    saved_intermediate_points = None
+                    if return_intermediate_points:
+                        with open(filename.replace(".pkl", "_intermediate_points.pkl"), "rb") as f:
+                            saved_intermediate_points = pickle.load(f)
+                    return saved_paths, saved_intermediate_points
 
         assert self.scene.terrain.terrain_origins is not None, (
-            "Sampling paths by terrains needs terrain origins. If you are using a USD, make sure you have a "
-            "version of IsaacLab-Internal that assigns terrain_origins for USDs in terrain_importer."
+            "Sampling paths by terrains needs terrain origins. If you are using a USD, make sure the terrain importer "
+            "assigns terrain_origins for USDs (e.g. `nav_suite.terrains.NavTerrainImporter`)."
         )
 
         # analyse terrain if not done yet
@@ -160,10 +221,10 @@ class TrajectorySampling:
                 hasattr(self.cfg.terrain_analysis.class_type, "instance")
                 and self.cfg.terrain_analysis.class_type.instance() is not None
             ):
-                self.terrain_analyser = self.cfg.terrain_analysis.class_type.instance()
+                self.terrain_analyser: TerrainAnalysisSingleton = self.cfg.terrain_analysis.class_type.instance()
             else:
-                self.terrain_analyser = self.cfg.terrain_analysis.class_type(
-                    self.cfg.terrain_analysis, scene=self.scene
+                self.terrain_analyser: TerrainAnalysis | TerrainAnalysisSingleton = (
+                    self.cfg.terrain_analysis.class_type(self.cfg.terrain_analysis, scene=self.scene)
                 )
         if not self.terrain_analyser.complete:
             self.terrain_analyser.analyse()
@@ -171,100 +232,28 @@ class TrajectorySampling:
         # map distance to idx pairs
         random.seed(seed)
 
-        # get index of samples within length
-        within_length = (self.terrain_analyser.samples[:, 2] > min_path_length) & (
-            self.terrain_analyser.samples[:, 2] <= max_path_length
+        # split the samples by terrain
+        samples_by_terrain, intermediate_points = self.terrain_analyser.split_samples_by_terrain(
+            num_samples_per_terrain=num_paths,
+            min_path_length=min_path_length,
+            max_path_length=max_path_length,
+            filter_target_within_terrain=filter_target_within_terrain,
+            terrain_level_sampling=terrain_level_sampling,
+            level_axes=level_axes,
+            return_intermediate_points=return_intermediate_points,
         )
-
-        # apply the within_length filter
-        filtered_samples = self.terrain_analyser.samples[within_length]
-        # returns a tensor [row_idx, col_idx]
-        filtered_samples_subterrains_origins = self.terrain_analyser.sample_terrain_origins[within_length]
-
-        # filter if start and end point within the same terrain
-        if filter_target_within_terrain:
-            filtered_samples_subterrains_targets = self.terrain_analyser.sample_terrain_targets[within_length]
-
-            # filter target points within the same terrain as the start points
-            same_terrain = torch.all(
-                filtered_samples_subterrains_origins == filtered_samples_subterrains_targets, dim=-1
-            )
-            filtered_samples = filtered_samples[same_terrain]
-            filtered_samples_subterrains_origins = filtered_samples_subterrains_origins[same_terrain]
-
-        # randomly permute the filtered samples
-        rand_idx = torch.randperm(filtered_samples.shape[0], device=self.terrain_analyser.device)
-
-        # select the samples
-        randomized_samples = filtered_samples[rand_idx]
-        randomized_samples_subterrains_origins = filtered_samples_subterrains_origins[rand_idx]
-
-        # filter edge cases
-        assert (
-            randomized_samples.shape[0] > 0
-        ), f"[ERROR] No paths found with length [{min_path_length},{max_path_length}]"
-        if randomized_samples.shape[0] < num_paths:
-            omni.log.warn(
-                f"Only {randomized_samples.shape[0]} paths found with length"
-                f" [{min_path_length},{max_path_length}] instead of {num_paths}"
-            )
-
-        # Make a samples by terrain tensor for easy indexing in goal_command. We need the equivalent number of paths
-        # per terrain, so we take the min number of paths in the terrains and trim each terrain's paths to that number.
-        num_rows, num_cols = self.scene.terrain.terrain_origins.shape[:2]
-        if terrain_level_sampling:
-            terrain_levels, samples_per_terrain_level = torch.unique(
-                randomized_samples_subterrains_origins[:, 0], return_counts=True
-            )
-            assert len(terrain_levels) == num_rows, "Not all terrain levels have paths."
-            if samples_per_terrain_level.min().item() < num_paths:
-                omni.log.warn(
-                    f"Only {samples_per_terrain_level.min().item()} paths found for terrain level "
-                    f"{terrain_levels[samples_per_terrain_level.min().item()]} instead of {num_paths}"
-                )
-                samples_per_terrain_level = samples_per_terrain_level.min().item()
-            else:
-                samples_per_terrain_level = num_paths
-
-            samples_by_terrain = torch.zeros(num_rows, samples_per_terrain_level, 7)
-            for row in range(num_rows):
-                mask = randomized_samples_subterrains_origins[:, 0] == row
-                clipped = randomized_samples[mask][:samples_per_terrain_level]
-                samples_by_terrain[row, :, :3] = self.terrain_analyser.points[clipped[:, 0].type(torch.int64)]
-                samples_by_terrain[row, :, 3:6] = self.terrain_analyser.points[clipped[:, 1].type(torch.int64)]
-                samples_by_terrain[row, :, 6] = clipped[:, 2]
-        else:
-            subterrain_idx_origins = (
-                randomized_samples_subterrains_origins[:, 0] * num_cols + randomized_samples_subterrains_origins[:, 1]
-            )
-            env_samples, samples_per_terrain = torch.unique(subterrain_idx_origins, return_counts=True)
-            assert len(env_samples) == num_rows * num_cols, "Not all terrains have paths."
-            if samples_per_terrain.min().item() < num_paths / (num_rows * num_cols):
-                omni.log.warn(
-                    f"Only {samples_per_terrain.min().item()} paths found per terrain instead of"
-                    f" {num_paths / (num_rows * num_cols)}"
-                )
-                samples_per_terrain = samples_per_terrain.min().item()
-            else:
-                samples_per_terrain = math.floor(num_paths / (num_rows * num_cols))
-
-            # Make the return tensor, of shape [num_terrain_levels, num_terrain_types, num_paths, 7]
-            samples_by_terrain = torch.zeros(num_rows, num_cols, samples_per_terrain, 7)
-            for row, col in itertools.product(range(num_rows), range(num_cols)):
-                mask = subterrain_idx_origins == int(row * num_cols + col)
-                clipped = randomized_samples[mask][:samples_per_terrain]
-                samples_by_terrain[row, col, :, :3] = self.terrain_analyser.points[clipped[:, 0].type(torch.int64)]
-                samples_by_terrain[row, col, :, 3:6] = self.terrain_analyser.points[clipped[:, 1].type(torch.int64)]
-                samples_by_terrain[row, col, :, 6] = clipped[:, 2]
 
         # save curr_data as pickle
         if self.cfg.enable_saved_paths_loading:
             filename = self._get_save_path_trajectories(seed, num_paths, min_path_length, max_path_length)
             with open(filename, "wb") as f:
                 pickle.dump(samples_by_terrain, f)
+            if return_intermediate_points:
+                with open(filename.replace(".pkl", "_intermediate_points.pkl"), "wb") as f:
+                    pickle.dump(intermediate_points, f)
 
         # define start points
-        return samples_by_terrain
+        return samples_by_terrain, intermediate_points
 
     ###
     # Save paths

@@ -5,11 +5,6 @@
 
 from __future__ import annotations
 
-import os
-
-# Set the PYTORCH_CUDA_ALLOC_CONF environment variable
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:256"
-
 import torch
 
 import isaaclab.sim as sim_utils

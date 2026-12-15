@@ -38,6 +38,17 @@ class GoalCommandCfg(GoalCommandBaseCfg):
     """Configuration for the actual trajectory sampling class. Defines amount of points in the terrain from which
     the start-goal pairs are sampled."""
 
+    failed_path_resampling_ratio: float = 0.0
+    """Ratio of prev. failed paths that is added to the new sampled paths.
+
+    The class includes a buffer to save the failed start-goal pairs and possible terrain ids (if subterrain sampling is
+     enabled). The buffer has to be populated by the termination events. The ratio is then used to sample additional
+    paths from the set of failed paths.
+
+    .. note::
+        This is only active if the sampling mode is "autonomous".
+    """
+
     ###
     # Resampling and correct setting of goal commands
     ###
@@ -53,11 +64,20 @@ class GoalCommandCfg(GoalCommandBaseCfg):
         called again.
     """
 
-    reset_pos_term_name: str | None = "reset_base"
-    """Name of the termination term that resets the base position.
+    reset_term_names: list[str] | str | None = "reset_base"
+    """Names of the event terms that depend on new goal commands.
 
-    This term is normally called before the goal resample and therefore with the old commands. To fix this, we
-    call it again after the goal resample."""
+    These terms are normally called before the goal resample and therefore with the old commands. To fix this, we
+    call them again after the goal resample.
+
+    If a list is passed, the terms are called in the order of the list. If a single string is passed, the term is called
+    once. If None is passed, no terms are called.
+
+    .. note::
+        If an event term's params dict contains a ``"trigger"`` key set to ``False``, the term will be skipped
+        by the normal event loop and only executed here. The goal command sets ``trigger=True`` when calling
+        these terms, allowing events that must fire after the new goal is set to opt out of the regular loop.
+    """
 
     ###
     # Sample distribution over the terrain
@@ -90,3 +110,46 @@ class GoalCommandCfg(GoalCommandBaseCfg):
         The `TerrainAnalysisCfg` of `TrajectorySamplingCfg` has be the non-singleton version, otherwise the same
         analysis object will be used for all subterrains.
     """
+
+    filter_target_within_terrain: bool = True
+    """If True, the target point will be within the same terrain as the start point.
+
+    .. note::
+        This is only active if :attr:`terrain_level_sampling` or :attr:`subterrain_sampling` is True and
+        the terrain type is ``generator``.
+    """
+
+    level_axes: Literal["row", "col"] = "row"
+    """The axis along which the terrain levels are sampled, can be "row" or "col".
+
+    .. note::
+        This is only active if :attr:`terrain_level_sampling` or :attr:`subterrain_sampling` is True and
+        the terrain type is ``generator``.
+    """
+
+    ###
+    # Subgoals
+    ###
+
+    num_subgoals: int = 0
+    """Number of subgoals to sample from the current path."""
+
+    subgoal_distances: list[float] = [5.0, 10.0]
+    """Distance range to sample the subgoals from the current path."""
+
+    subgoal_update_mode: Literal["constant", "progress", "none"] = "none"
+    """Define how the subgoals should be updated. Default to "none" which means the world position is not updated.
+
+    - constant: Subgoals are constantly checked and updated
+    - progress: Subgoals are updated once distance - spawn buffer progress has been made.
+    - none: Subgoals are not updated."""
+
+    subgoal_update_threshold: float = 0.7
+    """Progress threshold to update subgoals, only used if `subgoal_update_mode` is set to `progress`"""
+
+    track_full_subgoals_path: bool = False
+    """If True, the trajectory sampler is asked to return intermediate path points and the
+    runtime buffer ``intermediate_points_w`` is allocated independently of
+    :attr:`num_subgoals`. This makes the full upcoming path available to read-only
+    consumers (e.g. critic observations) while leaving the actor command shape untouched.
+    Default ``False`` preserves existing semantics."""

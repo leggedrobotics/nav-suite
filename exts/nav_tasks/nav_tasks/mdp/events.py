@@ -13,10 +13,18 @@ import omni.log
 from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils.math import quat_from_euler_xyz, sample_uniform
+from isaaclab.utils.warp import convert_to_warp_mesh
 
 from nav_suite.terrain_analysis import TerrainAnalysisCfg, TerrainAnalysisSingletonCfg
 
-from .commands import FixGoalCommand, GoalCommand
+from .commands import ConsecutiveGoalCommand, FixGoalCommand, GoalCommand
+
+# MultiMeshRayCaster is not part of every Isaac Lab release (e.g. not of v2.1.1). Only
+# :func:`add_individual_terrain_meshes_to_raycaster` needs it.
+try:
+    from isaaclab.sensors import MultiMeshRayCaster
+except ImportError:
+    MultiMeshRayCaster = None
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -145,6 +153,8 @@ def reset_robot_position(
     spawn_in_env_frame: bool = False,
     set_default_joint_state: bool = True,
     add_default_base_pos: bool = False,
+    reset_only_terminated: bool = False,
+    deterministic: bool = False,
 ):
     """Reset the asset root state to the spawn state defined by the command generator.
 
@@ -159,6 +169,10 @@ def reset_robot_position(
         add_default_base_pos: Whether to add the default base position to the spawn position. Defaults to False.
             This is typically not necessary, as the robot height is added to the points in the
             :class:`nav_collectors.terrain_analysis.TerrainAnalysis` Module
+        reset_only_terminated: Whether to reset only the terminated and not timeout environments. Defaults to False.
+        deterministic: Whether to spawn without random draws: the heading offset is ``yaw_range[0]``, the velocity is
+            the default one, and only the envs the command's ``envs_to_teleport`` returns are moved (all by default).
+            Defaults to False.
 
     .. note::
         This event assumes the existence of 'pos_spawn_w' and 'heading_spawn_w' in the command generator term,
@@ -168,7 +182,20 @@ def reset_robot_position(
     """
     # extract the used quantities (to enable type-hinting)
     asset: Articulation = env.scene[asset_cfg.name]
-    goal_cmd_generator: GoalCommand | FixGoalCommand = env.command_manager.get_term(goal_command_generator_name)  # type: ignore
+    goal_cmd_generator: GoalCommand | FixGoalCommand | ConsecutiveGoalCommand = env.command_manager.get_term(goal_command_generator_name)  # type: ignore
+
+    if reset_only_terminated and len(env_ids) != env.num_envs:  # first reset for all cases
+        env_ids = env_ids[env.termination_manager.terminated[env_ids]]
+        if len(env_ids) == 0:
+            return
+
+    if deterministic:
+        env_ids = goal_cmd_generator.envs_to_teleport(env_ids)
+        if len(env_ids) == 0:
+            return
+
+    if isinstance(goal_cmd_generator, ConsecutiveGoalCommand):
+        goal_cmd_generator.update_spawn_pos(env_ids)
 
     # positions - based on given start points (command generator)
     positions = goal_cmd_generator.pos_spawn_w[env_ids]
@@ -178,17 +205,23 @@ def reset_robot_position(
         positions += env.scene.env_origins[env_ids]
 
     # yaw range
-    yaw_samples = sample_uniform(yaw_range[0], yaw_range[1], (len(env_ids), 1), device=asset.device)
+    if deterministic:
+        yaw_samples = torch.full((len(env_ids), 1), yaw_range[0], device=asset.device)
+    else:
+        yaw_samples = sample_uniform(yaw_range[0], yaw_range[1], (len(env_ids), 1), device=asset.device)
     yaw_samples += goal_cmd_generator.heading_spawn_w[env_ids].unsqueeze(1)
     orientations = quat_from_euler_xyz(
         torch.zeros_like(yaw_samples), torch.zeros_like(yaw_samples), yaw_samples
     ).squeeze(1)
 
     # velocities - zero
-    range_list = [velocity_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z", "roll", "pitch", "yaw"]]
-    ranges = torch.tensor(range_list, device=asset.device)
-    rand_samples = sample_uniform(ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=asset.device)
-    velocities = asset.data.default_root_state[env_ids, 7:13] + rand_samples
+    if deterministic:
+        velocities = asset.data.default_root_state[env_ids, 7:13].clone()
+    else:
+        range_list = [velocity_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z", "roll", "pitch", "yaw"]]
+        ranges = torch.tensor(range_list, device=asset.device)
+        rand_samples = sample_uniform(ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=asset.device)
+        velocities = asset.data.default_root_state[env_ids, 7:13] + rand_samples
 
     # set into the physics simulation
     asset.write_root_pose_to_sim(torch.cat([positions, orientations], dim=-1), env_ids=env_ids)
@@ -200,3 +233,38 @@ def reset_robot_position(
         default_joint_vel = asset.data.default_joint_vel[env_ids].clone()
         # set into the physics simulation
         asset.write_joint_state_to_sim(default_joint_pos, default_joint_vel, env_ids=env_ids)
+
+
+###
+# Pre-Startup
+###
+
+
+def add_individual_terrain_meshes_to_raycaster(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor,
+):
+    """Add the individual terrain meshes to the raycaster.
+
+    This is useful when the terrain is imported with the :class:`nav_suite.terrains.NavTerrainImporter` and multiple
+    meshes are combined to a single PhysX mesh but we want to keep the individual meshes for the raycaster.
+
+    .. note::
+        Requires the ``MultiMeshRayCaster`` sensor of Isaac Lab, which not every Isaac Lab release provides.
+    """
+    if MultiMeshRayCaster is None:
+        raise ImportError(
+            "add_individual_terrain_meshes_to_raycaster requires `isaaclab.sensors.MultiMeshRayCaster`, which this"
+            " Isaac Lab version does not provide."
+        )
+
+    # get the individual terrain meshes
+    terrain_importer = env.scene.terrain.individual_terrain_meshes
+    for prim_path, mesh_dict in terrain_importer.items():
+        wp_meshes = []
+        for mesh_prim_path, trimesh_mesh in mesh_dict.items():
+            wp_mesh = convert_to_warp_mesh(trimesh_mesh.vertices, trimesh_mesh.faces, device=env.device)
+            MultiMeshRayCaster.prim_path_to_mesh_id[mesh_prim_path] = wp_mesh.id
+            wp_meshes.append(wp_mesh)
+
+        MultiMeshRayCaster.meshes[prim_path] = [wp_meshes] * env.num_envs

@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from .patterns_cfg import FootScanPatternCfg
 from .sensor_utils import *  # noqa: F403
 from .stereolabs import (
     ZED_X_MINI_WIDE_RAYCASTER_CFG,

@@ -27,6 +27,7 @@ def camera_image(
     data_type: str = "distance_to_image_plane",
     flatten: bool = False,
     nan_fill_value: float | None = None,
+    clip_range: tuple[float, float] | None = None,
 ) -> torch.Tensor:
     """Camera image Observations.
 
@@ -39,6 +40,7 @@ def camera_image(
         data_type: The type of data to extract from the sensor. Default is "distance_to_image_plane".
         flatten: If True, the image will be flattened to 1D. Default is False.
         nan_fill_value: The value to fill nan/inf values with. If None, the maximum distance of the sensor will be used.
+        clip_range: Values outside the range will be clipped to the `nan_fill_value`. If None, no clipping is executed. Default is None.
 
     Returns:
         The image data."""
@@ -51,6 +53,9 @@ def camera_image(
         if nan_fill_value is None:
             nan_fill_value = sensor.cfg.max_distance
         img = torch.nan_to_num(img, nan=nan_fill_value, posinf=nan_fill_value, neginf=0.0)
+        if clip_range is not None:
+            img[img < clip_range[0]] = 0.0
+            img[img > clip_range[1]] = nan_fill_value
 
     # if type torch.uint8, convert to float and scale between 0 and 1
     if img.dtype == torch.uint8:

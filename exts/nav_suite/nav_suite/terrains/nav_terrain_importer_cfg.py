@@ -16,6 +16,15 @@ class NavTerrainImporterCfg(TerrainImporterCfg):
     class_type: type = NavTerrainImporter
     """The class name of the terrain importer."""
 
+    single_physx_mesh: bool = False
+    """Whether to merge all terrains into a single PhysX mesh. Defaults to False.
+
+    .. note::
+        Individual meshes are stored in the :attr:`individual_terrain_meshes` attribute. If multiple meshes should be
+        used for raycasting, add the event :func:`nav_tasks.mdp.add_individual_terrain_meshes_to_raycaster` to the
+        events in your environment config.
+    """
+
     usd_uniform_env_spacing: float | None = None
     """Grid-like environment spacing for USD terrains. Defaults to None.
 

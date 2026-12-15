@@ -59,5 +59,60 @@ class FixGoalCommandCfg(GoalCommandBaseCfg):
 
     This will run the :func:`nav_suite.terrain_analysis.TerrainAnalysis.construct_height_map` function."""
 
-    terrain_analysis: TerrainAnalysisCfg | TerrainAnalysisSingletonCfg = TerrainAnalysisCfg()
+    terrain_analysis: TerrainAnalysisCfg | TerrainAnalysisSingletonCfg | None = TerrainAnalysisCfg()
     """Configuration for the trajectory analysis used to get the terrain height for the goal point projection."""
+
+    subterrain_sampling: bool = False
+    """Record the terrain id of each environment.
+
+    Per default, the fixed command generator samples goals per subterrain. This flag records the terrain ids for
+    comparability with other goal command generators.
+    """
+
+    equal_subterrain_distribution: bool = False
+    """If True, the goals are distributed equally over all subterrains. Default is False.
+
+    .. note::
+        This will ignore the max_init_terrain_level parameter."""
+
+    ###
+    # Subgoals
+    ###
+
+    num_subgoals: int = 0
+    """Number of subgoals to provide along the path from spawn to goal."""
+
+    fix_subgoal_positions: list[list[float]] | None = None
+    """Fixed subgoal positions relative to the point set in :attr:`relative_terrain_origin`.
+
+    If provided, must contain exactly :attr:`num_subgoals` entries, each being ``[x, y, z]`` in meters.
+    These positions are used directly as subgoals, independent of terrain analysis.
+    """
+
+    subgoal_distances: list[float] = [5.0, 10.0]
+    """Distances from the current position at which subgoals are selected along the path.
+
+    Only used when terrain analysis is available and :attr:`fix_subgoal_positions` is None.
+    Must have length equal to :attr:`num_subgoals`.
+    """
+
+    subgoal_update_mode: Literal["constant", "progress", "goal", "none"] = "none"
+    """Define how terrain-analysis based subgoals should be updated during an episode.
+
+    - constant: Subgoals are constantly checked and updated based on robot position.
+    - progress: Subgoals are updated once sufficient progress toward the goal has been made.
+    - goal: Subgoals are set to the goal position. Automatically selected when neither
+      :attr:`fix_subgoal_positions` nor terrain analysis are available.
+    - none: Subgoals are not updated.
+
+    Only applies when terrain analysis-based subgoals are used (i.e., :attr:`fix_subgoal_positions` is None).
+    """
+
+    subgoal_update_threshold: float = 0.7
+    """Progress threshold to update subgoals. Only used if :attr:`subgoal_update_mode` is ``progress``."""
+
+    max_intermediate_points: int = 15
+    """Maximum number of intermediate path points stored per environment for subgoal selection.
+
+    Only used with terrain analysis-based subgoals (when :attr:`fix_subgoal_positions` is None).
+    """

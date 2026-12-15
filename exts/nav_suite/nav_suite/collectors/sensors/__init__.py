@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from .base import SensorBase
+from .base import ManagerBasedEnvDummy, SensorBase
 from .base_cfg import SensorBaseCfg
 from .camera import CameraSensor
 from .camera_cfg import CameraSensorCfg

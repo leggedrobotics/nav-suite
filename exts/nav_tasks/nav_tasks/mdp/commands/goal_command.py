@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import numpy as np
 import torch
 from collections.abc import Sequence
@@ -21,6 +22,8 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_
 
 from nav_suite.collectors import TrajectorySampling
 from nav_suite.terrain_analysis import TerrainAnalysis, TerrainAnalysisSingleton
+
+from nav_tasks.utils.buffer import SamplesRollingBuffer
 
 from .goal_command_base import CYLINDER_MARKER_CFG, GoalCommandBaseTerm
 
@@ -77,6 +80,29 @@ class GoalCommand(GoalCommandBaseTerm):
 
         # -- tracking when the trajectory config was last updated, for use in curriculum updates.
         self.last_update_config_env_step = 0
+
+        # -- subterrain index
+        self.curr_subterrain_idx = torch.ones(self.num_envs, device=self.device, dtype=torch.long) * -1
+
+        # whether the trajectory sampler should return / the runtime should track the
+        # full intermediate path (kept independent of ``num_subgoals`` so the critic can
+        # read it even when the actor sees no subgoals)
+        self._return_intermediate_points = self.cfg.num_subgoals > 0 or self.cfg.track_full_subgoals_path
+
+        # -- intermediate points command
+        if self.cfg.num_subgoals > 0:
+            self.intermediate_points_command_w = torch.zeros(
+                self.num_envs, self.cfg.num_subgoals, 3, device=self.device
+            )
+            self.intermediate_points_command_b = torch.zeros(
+                self.num_envs, self.cfg.num_subgoals, 3, device=self.device
+            )
+            self._all_indices = torch.arange(self.num_envs, device=self.device)
+        else:
+            self.intermediate_points_command_w = None
+            self.intermediate_points_command_b = None
+            if self.cfg.track_full_subgoals_path:
+                self._all_indices = torch.arange(self.num_envs, device=self.device)
 
         # init trajectory sampling object
         if self.cfg.subterrain_sampling and self._env.scene.terrain.cfg.terrain_type == "usd":
@@ -138,6 +164,18 @@ class GoalCommand(GoalCommandBaseTerm):
         # -- run terrain analysis and sample first trajectories
         self.sample_trajectories()
 
+        # -- init buffer for failed paths if cfg.failed_path_resampling_ratio > 0.0
+        # -- only do after the first samples to get the path dimension correctly
+        if self.cfg.failed_path_resampling_ratio > 0.0:
+            self.failed_path_buffer = SamplesRollingBuffer(
+                num_samples=int(self.cfg.num_pairs * 2),
+                sample_shape=tuple(
+                    self.paths.shape[-1],
+                ),
+                device=self.device,
+            )
+            self.metrics["failed_path_buffer_size"] = 0.0
+
         print(self.__str__())
 
     def __str__(self) -> str:
@@ -153,8 +191,18 @@ class GoalCommand(GoalCommandBaseTerm):
 
     @property
     def command(self) -> torch.Tensor:
-        """The desired base pose in base frame. Shape is (num_envs, 4)."""
-        return torch.cat((self.pos_command_b, self.heading_command_b.unsqueeze(-1)), dim=1)
+        """The desired base pose in base frame. Shape is (num_envs, 4 + num_subgoals * 3)."""
+        if self.intermediate_points_command_b is not None:
+            return torch.cat(
+                (
+                    self.pos_command_b,
+                    self.heading_command_b.unsqueeze(-1),
+                    self.intermediate_points_command_b.reshape(self.num_envs, -1),
+                ),
+                dim=1,
+            )
+        else:
+            return torch.cat((self.pos_command_b, self.heading_command_b.unsqueeze(-1)), dim=1)
 
     @property
     def path_sampled_ratio(self) -> float:
@@ -165,6 +213,11 @@ class GoalCommand(GoalCommandBaseTerm):
     def all_path_completed(self) -> torch.Tensor:
         """Check if all the sampled paths have been completed by a robot (i.e. all environments are no longer updated)"""
         return self._not_updated_envs.all()
+
+    @property
+    def not_updated_envs(self) -> torch.Tensor:
+        """Boolean mask of environments that have used up all trajectory samples. Shape (num_envs,)."""
+        return self._not_updated_envs
 
     @property
     def nb_generated_paths(self) -> int:
@@ -203,14 +256,20 @@ class GoalCommand(GoalCommandBaseTerm):
     def sample_trajectories(self):
         """Sample trajectories"""
         # Sample new start-goal pairs from RRT
-        omni.log.info(
-            "Sampling start-goal pairs with following configuration:\n"
+        print(
+            "[GoalCommand] Sampling start-goal pairs with following configuration:\n"
             f"\tNumber of start-goal pairs: {self.cfg.num_pairs}\n"
             f"\tMinimum path length: {self.cfg.path_length_range[0]}\n"
             f"\tMaximum path length: {self.cfg.path_length_range[1]}"
         )
 
-        if self.cfg.subterrain_sampling and self._env.scene.terrain.cfg.terrain_type == "generator":
+        # number of samples per level (only filled if terrain_level_sampling is True)
+        self.nb_sampled_paths_per_level = None
+        self.subterrain_idx = None
+
+        if (
+            self.cfg.terrain_level_sampling or self.cfg.subterrain_sampling
+        ) and self._env.scene.terrain.cfg.terrain_type == "generator":
             # Check if the terrain being used has terrain_origins defined. If not, we can't use
             # the sample_paths_by_terrain function.
             assert (
@@ -220,57 +279,176 @@ class GoalCommand(GoalCommandBaseTerm):
             # [start_x, start_y, start_z, goal_x, goal_y, goal_z, path_length] with shape
             # (num_terrain_levels, num_terrain_types, num_pairs, 7)
             # Note that this module assumes start_z and goal_z are at the robot's base height above the terrain.
-            self.paths = self._traj_sampling["/World"].sample_paths_by_terrain(
+            self.paths, intermediate_points = self._traj_sampling["/World"].sample_paths_by_terrain(
                 num_paths=self.cfg.num_pairs,
                 min_path_length=self.cfg.path_length_range[0],
                 max_path_length=self.cfg.path_length_range[1],
                 terrain_level_sampling=self.cfg.terrain_level_sampling,
+                filter_target_within_terrain=self.cfg.filter_target_within_terrain,
+                level_axes=self.cfg.level_axes,
+                return_intermediate_points=self._return_intermediate_points,
             )
+            # new path dimension is 7 + 3 * num_subgoals
+            if self._return_intermediate_points and intermediate_points is not None:
+                self.paths = torch.cat(
+                    (self.paths, intermediate_points.reshape(*intermediate_points.shape[:-2], -1)), dim=-1
+                )
 
-            if self.cfg.terrain_level_sampling:
-                # reshape paths to (row, num_paths, 7)
-                self.paths = self.paths.reshape(self.paths.shape[0], -1, 7)
-                if self.paths.shape[1] < self.num_envs:
-                    omni.log.warn("Number of paths sampled is less than the number of environments. Will repeat paths.")
-                    self.paths = self.paths.repeat(1, (self.num_envs // self.paths.shape[1]) + 1, 1)
-            else:
-                self.paths = self.paths.reshape(-1, 7)
+            # reshape paths to (num levels along axis, num_paths, 7)
+            num_sampled_paths = math.prod(self.paths.shape[:-1])
+            if num_sampled_paths < self.num_envs:
+                omni.log.warn(
+                    f"Number of paths sampled ({num_sampled_paths}) is less than the number of environments"
+                    f" ({self.num_envs}). Will repeat paths."
+                )
+                self.paths = torch.repeat_interleave(self.paths, (self.num_envs // num_sampled_paths) + 1, dim=-2)
+            self.nb_sampled_paths_per_level = torch.zeros(self.paths.shape[:-2], device="cpu", dtype=torch.long)
+            # get the subterrain / level idx for each path
+            num_terrains = torch.arange(math.prod(self.paths.shape[:-2]), device=self.device, dtype=torch.long)
+            num_terrains = num_terrains.reshape(*reversed(self.paths.shape[:-2])).T
+            self.subterrain_idx = torch.repeat_interleave(num_terrains[..., None], self.paths.shape[-2], dim=-1)
+
+            # subterrain sampling balances over all subterrains; level sampling depends on the level of the different
+            # robots so we flatten the paths here
+            if self.cfg.subterrain_sampling:
+                # reshape with column major order to make sure that the starting points are sampled over all terrains
+                dims = list(range(self.paths.ndim))[::-1]
+                self.paths = self.paths.permute(dims).reshape(self.paths.shape[-1], -1).t()
+                # NOTE: if the subterrain_idx is not the row or col index, the sorting of the subterrains is done as follows
+                #           |----------|-----------|-----------|
+                #  column 2 |    2     |     5     |     8     |
+                #           |----------|-----------|-----------|
+                #  column 1 |    1     |     4     |     7     |
+                #           |----------|-----------|-----------|
+                #  column 0 |    0     |     3     |     6     |
+                #           |----------|-----------|-----------|
+                #               row 0      row 1       row 2
+                dims = list(range(self.subterrain_idx.ndim))[::-1]
+                self.subterrain_idx = self.subterrain_idx.permute(dims).reshape(-1)
+
         elif self.cfg.subterrain_sampling and self._env.scene.terrain.cfg.terrain_type == "usd":
             # execute a terrain analysis for each subterrain
             paths = []
+            intermediate_points = []
             num_paths_sampled = 0
             for subterrain_prim_path, subterrain_traj_sampler in self._traj_sampling.items():
                 # set the terrain analysis cfg for the subterrain
                 omni.log.info(f"Sampling paths for subterrain: {subterrain_prim_path}")
-                paths.append(
-                    subterrain_traj_sampler.sample_paths(
-                        num_paths=self.cfg.num_pairs,
-                        min_path_length=self.cfg.path_length_range[0],
-                        max_path_length=self.cfg.path_length_range[1],
-                    )
+                curr_paths, curr_intermediate_points = subterrain_traj_sampler.sample_paths(
+                    num_paths=self.cfg.num_pairs,
+                    min_path_length=self.cfg.path_length_range[0],
+                    max_path_length=self.cfg.path_length_range[1],
+                    return_intermediate_points=self._return_intermediate_points,
                 )
-                num_paths_sampled += len(paths[-1])
+                paths.append(curr_paths)
+                intermediate_points.append(curr_intermediate_points)
+                num_paths_sampled += len(curr_paths)
 
             # stack paths interleaved (i.e. subterrain 1, subterrain 2, subterrain 1, subterrain 2, ...)
             self.paths = torch.stack(paths, dim=1).reshape(-1, paths[0].shape[1])
-            subterrain_idx = [torch.ones(curr_path.shape[0], 1) * idx for idx, curr_path in enumerate(paths)]
+            if self._return_intermediate_points and intermediate_points is not None:
+                self.paths = torch.cat(
+                    (self.paths, torch.stack(intermediate_points, dim=1).reshape(-1, intermediate_points[0].shape[1])),
+                    dim=-1,
+                )
+            subterrain_idx = [
+                torch.ones(curr_path.shape[0], 1, device=self.device) * idx for idx, curr_path in enumerate(paths)
+            ]
             self.subterrain_idx = torch.stack(subterrain_idx, dim=1).reshape(-1)
-        else:
+
+        elif self.cfg.terrain_level_sampling is False and self.cfg.subterrain_sampling is False:
             # paths have the entries:
             # [start_x, start_y, start_z, goal_x, goal_y, goal_z, path_length] with shape (num_paths, 7)
-            self.paths = self._traj_sampling["/World"].sample_paths(
+            self.paths, intermediate_points = self._traj_sampling["/World"].sample_paths(
                 num_paths=self.cfg.num_pairs,
                 min_path_length=self.cfg.path_length_range[0],
                 max_path_length=self.cfg.path_length_range[1],
+                return_intermediate_points=self._return_intermediate_points,
+            )
+            if self._return_intermediate_points and intermediate_points is not None:
+                self.paths = torch.cat(
+                    (self.paths, intermediate_points.reshape(*intermediate_points.shape[:-2], -1)), dim=-1
+                )
+
+        elif self.cfg.terrain_level_sampling and self._env.scene.terrain.cfg.terrain_type == "usd":  # noqa: R506
+            raise NotImplementedError("Terrain level sampling is not supported for USD terrains.")
+
+        else:
+            raise ValueError(
+                f"Invalid configuration for terrain level sampling ({self.cfg.terrain_level_sampling}) and subterrain"
+                f" sampling ({self.cfg.subterrain_sampling}) with terrain type:"
+                f" {self._env.scene.terrain.cfg.terrain_type}"
             )
 
+        if self.cfg.failed_path_resampling_ratio > 0.0 and self.failed_path_buffer.fill_idx > 0:
+            failed_paths = self.failed_path_buffer.buffer[: self.failed_path_buffer.fill_idx]
+            if self.cfg.subterrain_sampling:
+                failed_paths, failed_path_subterrain_idx = torch.split(failed_paths, [7, 1], dim=1)
+                failed_path_subterrain_idx = failed_path_subterrain_idx.squeeze(-1)
+                failed_paths_unique_subterrains, failed_paths_count_subterrains = torch.unique(
+                    failed_path_subterrain_idx, return_counts=True
+                )
+                # get the indexes which samples should be replaced
+                all_path_idx = torch.arange(self.paths.shape[0], device=self.device)
+                all_failed_path_idx = torch.arange(failed_paths.shape[0], device=self.device)
+                # init buffers for source and target indices
+                target_idx = []
+                source_idx = []
+                for subterrain_idx, failed_paths_count in zip(
+                    failed_paths_unique_subterrains, failed_paths_count_subterrains
+                ):
+                    curr_path_subterrain_idx = all_path_idx[self.subterrain_idx == subterrain_idx]
+                    curr_failed_path_subterrain_idx = all_failed_path_idx[failed_path_subterrain_idx == subterrain_idx]
+                    if len(curr_failed_path_subterrain_idx) == 0 or len(curr_path_subterrain_idx) == 0:
+                        continue
+
+                    # get the intended number of failed paths of all paths in the subterrain
+                    target_failed_paths_count = int(
+                        len(curr_path_subterrain_idx) * self.cfg.failed_path_resampling_ratio
+                    )
+                    # get target (self.paths) and source (faile_paths) indices to insert the failed paths
+                    if failed_paths_count <= target_failed_paths_count:
+                        curr_target_idx = curr_path_subterrain_idx[
+                            torch.randperm(len(curr_path_subterrain_idx))[:failed_paths_count]
+                        ]
+                        curr_source_idx = curr_failed_path_subterrain_idx
+                    else:
+                        curr_target_idx = curr_path_subterrain_idx[
+                            torch.randperm(len(curr_path_subterrain_idx))[:target_failed_paths_count]
+                        ]
+                        curr_source_idx = curr_failed_path_subterrain_idx[
+                            torch.randperm(len(curr_failed_path_subterrain_idx))[:target_failed_paths_count]
+                        ]
+                    target_idx.append(curr_target_idx)
+                    source_idx.append(curr_source_idx)
+                # replace the failed paths in the paths tensor
+                target_idx = torch.cat(target_idx, dim=0)
+                source_idx = torch.cat(source_idx, dim=0)
+                self.paths[target_idx] = failed_paths[source_idx].to(self.paths.device)
+
+                if self.cfg.num_subgoals > 0:
+                    raise NotImplementedError("Intermediate points are not implemented yet.")
+                    self.intermediate_points[target_idx] = self.intermediate_points[source_idx].to(
+                        self.intermediate_points.device
+                    )
+
+                # update metrics
+                self.metrics["failed_path_buffer_size"] = len(target_idx) / self.paths.shape[0]
+
+            else:
+                # replace the failed paths in the paths tensor at random indices
+                replace_paths_count = min(
+                    self.failed_path_buffer.fill_idx, int(self.paths.shape[0] * self.cfg.failed_path_resampling_ratio)
+                )
+                self.paths[torch.randperm(self.paths.shape[0])[:replace_paths_count]] = failed_paths[
+                    torch.randperm(failed_paths.shape[0])[:replace_paths_count]
+                ].to(self.paths.device)
+
+                # update metrics
+                self.metrics["failed_path_buffer_size"] = replace_paths_count / self.paths.shape[0]
+
         # Update number of paths
-        if self.cfg.terrain_level_sampling:
-            self._nb_generated_paths = self.paths.reshape(-1, 7).shape[0]
-            self.nb_sampled_paths_per_row = torch.zeros(self.paths.shape[0], device="cpu", dtype=torch.long)
-        else:
-            self._nb_generated_paths = self.paths.shape[0]
-            self.nb_sampled_paths_per_row = None
+        self._nb_generated_paths = self.paths.shape[0]
         self.nb_sampled_paths = 0
 
         omni.log.info(": Sampling has finished.")
@@ -302,28 +480,32 @@ class GoalCommand(GoalCommandBaseTerm):
 
             # if no infinite sampling, only update for as many environment as there are new trajectories
             if self.cfg.terrain_level_sampling:
+                if self.cfg.level_axes == "col":
+                    raise NotImplementedError("Col level axes is not fully implemented yet.")
+
                 # get the paths for the corresponding terrain level
                 curr_levels, level_counts = torch.unique(
                     self._env.scene.terrain.terrain_levels[env_ids], return_counts=True
                 )
 
-                sample = torch.zeros(len(env_ids), 7, device=self.paths.device)
+                sample = torch.zeros(len(env_ids), self.paths.shape[-1], device=self.paths.device)
                 for level, count in zip(curr_levels.tolist(), level_counts.tolist()):
                     level_env_ids = (self._env.scene.terrain.terrain_levels[env_ids] == level).to(self.paths.device)
-                    if count > (self.paths.shape[1] - self.nb_sampled_paths_per_row[level]):
+                    if count > (self.paths.shape[1] - self.nb_sampled_paths_per_level[level]):
                         # update non-updated environments
                         self._not_updated_envs[
                             env_ids[
                                 level_env_ids[
-                                    self.nb_sampled_paths_per_row[level] : self.nb_sampled_paths_per_row[level] + count
+                                    self.nb_sampled_paths_per_level[level] : self.nb_sampled_paths_per_level[level]
+                                    + count
                                 ]
                             ]
                         ] = True
                         # only update for as many environments as there are new trajectories
-                        level_env_ids[: max(self.paths.shape[1] - self.nb_sampled_paths_per_row[level], 0)] = False
+                        level_env_ids[: max(self.paths.shape[1] - self.nb_sampled_paths_per_level[level], 0)] = False
 
                     sample[level_env_ids] = self.paths[
-                        level, self.nb_sampled_paths_per_row[level] : self.nb_sampled_paths_per_row[level] + count
+                        level, self.nb_sampled_paths_per_level[level] : self.nb_sampled_paths_per_level[level] + count
                     ]
             else:
                 if len(env_ids) > self._nb_generated_paths - self.nb_sampled_paths:
@@ -332,10 +514,19 @@ class GoalCommand(GoalCommandBaseTerm):
                     # only update for as many environments as there are new trajectories
                     env_ids = env_ids[: max(self._nb_generated_paths - self.nb_sampled_paths, 0)]
                 sample = self.paths[self.nb_sampled_paths : self.nb_sampled_paths + len(env_ids)]
+
+                if self.cfg.subterrain_sampling:
+                    self.curr_subterrain_idx[env_ids] = self.subterrain_idx[
+                        self.nb_sampled_paths : self.nb_sampled_paths + len(env_ids)
+                    ]
+
             self.nb_sampled_paths += len(env_ids)
 
         elif self.cfg.sampling_mode == "autonomous":
             if self.cfg.terrain_level_sampling:
+                if self.cfg.level_axes == "col":
+                    raise NotImplementedError("Col level axes is not fully implemented yet.")
+
                 # get the paths for the corresponding terrain level
                 curr_levels, level_counts = torch.unique(
                     self._env.scene.terrain.terrain_levels[env_ids], return_counts=True
@@ -343,7 +534,7 @@ class GoalCommand(GoalCommandBaseTerm):
 
                 sample = torch.zeros(len(env_ids), 7, device=self.paths.device)
                 if any([
-                    count > (self.paths.shape[1] - self.nb_sampled_paths_per_row[level])
+                    count > (self.paths.shape[1] - self.nb_sampled_paths_per_level[level])
                     for level, count in zip(curr_levels, level_counts)
                 ]):
                     self.sample_trajectories()
@@ -351,15 +542,20 @@ class GoalCommand(GoalCommandBaseTerm):
 
                 for level, count in zip(curr_levels.tolist(), level_counts.tolist()):
                     sample[self._env.scene.terrain.terrain_levels[env_ids] == level] = self.paths[
-                        level, self.nb_sampled_paths_per_row[level] : self.nb_sampled_paths_per_row[level] + count
+                        level, self.nb_sampled_paths_per_level[level] : self.nb_sampled_paths_per_level[level] + count
                     ]
-                    self.nb_sampled_paths_per_row[level] += count
+                    self.nb_sampled_paths_per_level[level] += count
             else:
                 if len(env_ids) > self._nb_generated_paths - self.nb_sampled_paths:
                     self.sample_trajectories()
                     self.nb_sampled_paths = 0
 
                 sample = self.paths[self.nb_sampled_paths : self.nb_sampled_paths + len(env_ids)]
+
+                if self.cfg.subterrain_sampling:
+                    self.curr_subterrain_idx[env_ids] = self.subterrain_idx[
+                        self.nb_sampled_paths : self.nb_sampled_paths + len(env_ids)
+                    ]
 
             self.nb_sampled_paths += len(env_ids)
 
@@ -376,6 +572,9 @@ class GoalCommand(GoalCommandBaseTerm):
                 sample_idx = torch.randperm(self._nb_generated_paths)[: len(env_ids)]
                 sample = self.paths[sample_idx]
 
+                if self.cfg.subterrain_sampling:
+                    self.curr_subterrain_idx[env_ids] = self.subterrain_idx[sample_idx]
+
         else:
             raise ValueError(f"Invalid sampling mode: {self.cfg.sampling_mode}")
 
@@ -386,28 +585,70 @@ class GoalCommand(GoalCommandBaseTerm):
         self.pos_spawn_w[env_ids] = sample[:, :3].to(self._env.device)
         self.pos_spawn_w[env_ids, 2] += self.cfg.z_offset_spawn
 
-        # Calculate the spawn heading based on the goal position
+        # Calculate the spawn and goal heading based on the goal position
         self.heading_spawn_w[env_ids] = torch.atan2(
             self.pos_command_w[env_ids, 1] - self.pos_spawn_w[env_ids, 1],
             self.pos_command_w[env_ids, 0] - self.pos_spawn_w[env_ids, 0],
         )
-        # Calculate the goal heading based on the goal position
-        self.heading_command_w[env_ids] = torch.atan2(
-            self.pos_command_w[env_ids, 1] - self.pos_spawn_w[env_ids, 1],
-            self.pos_command_w[env_ids, 0] - self.pos_spawn_w[env_ids, 0],
-        )
+        self.heading_command_w[env_ids] = self.heading_spawn_w[env_ids]
 
         # Update path length buffer
         self.path_length_command[env_ids] = sample[:, 6].to(self._env.device)
 
+        # Update intermediate points command / full path buffer
+        if self._return_intermediate_points:
+            # Derive the point count from the path width instead of -1: in "bounded" mode the last
+            # reset truncates ``env_ids`` to the paths that are left, which can be none at all. A
+            # zero-row ``sample`` then makes ``-1`` ambiguous and reshape raises. Only policies with
+            # num_subgoals > 0 reach this block, which is why bounded sweeps failed for those alone.
+            num_intermediate = (sample.shape[1] - 7) // 3
+            if hasattr(self, "intermediate_points_w"):
+                self.intermediate_points_w[env_ids] = (
+                    sample[:, 7:].reshape(sample.shape[0], num_intermediate, 3).to(self._env.device)
+                )
+            else:
+                self.intermediate_points_w = (
+                    sample[:, 7:].reshape(sample.shape[0], num_intermediate, 3).to(self._env.device)
+                )
+            # ensure last point is the goal position
+            self.intermediate_points_w[env_ids, -1] = sample[:, 3:6].to(self._env.device)
+            if self.intermediate_points_command_w is not None:
+                self._update_subgoals(env_ids, sample[:, :3].to(self._env.device))
+
         # NOTE: the reset event is called before the new goal commands are generated, i.e. the spawn locations are
         # updated before the new goal commands are generated. To repsawn with the correct locations, we call here the
         # update spawn locations function
-        if self.cfg.reset_pos_term_name:
-            reset_term_idx = self._env.event_manager.active_terms["reset"].index(self.cfg.reset_pos_term_name)
-            self._env.event_manager._mode_term_cfgs["reset"][reset_term_idx].func(
-                self._env, env_ids, **self._env.event_manager._mode_term_cfgs["reset"][reset_term_idx].params
-            )
+        if self.cfg.reset_term_names:
+            if isinstance(self.cfg.reset_term_names, str):
+                reset_term_names = [self.cfg.reset_term_names]
+            else:
+                reset_term_names = self.cfg.reset_term_names
+
+            for reset_term_name in reset_term_names:
+                reset_term_idx = self._env.event_manager.active_terms["reset"].index(reset_term_name)
+                term_cfg = self._env.event_manager._mode_term_cfgs["reset"][reset_term_idx]
+                params = dict(term_cfg.params)
+                if "trigger" in params:
+                    params["trigger"] = True
+                term_cfg.func(self._env, env_ids, **params)
+
+    def _update_subgoals(self, env_ids: torch.Tensor, curr_position: torch.Tensor):
+        intermediate_points_distance = torch.cdist(
+            self.intermediate_points_w[env_ids], curr_position.unsqueeze(1)
+        ).squeeze(-1)
+
+        # set distances prev. to minimum one to zero
+        min_idx = intermediate_points_distance.argmin(dim=1)
+        idx = torch.arange(intermediate_points_distance.shape[1], device=intermediate_points_distance.device)
+        mask = idx.unsqueeze(0) < min_idx.unsqueeze(1)
+        intermediate_points_distance = intermediate_points_distance.masked_fill(mask, 0.0)
+
+        for subgoal_idx in range(self.cfg.num_subgoals):
+            curr_subgoal_distance = intermediate_points_distance - self.cfg.subgoal_distances[subgoal_idx]
+            curr_subgoal_idx = torch.argmin(torch.abs(curr_subgoal_distance), dim=-1)
+            self.intermediate_points_command_w[env_ids, subgoal_idx] = self.intermediate_points_w[
+                env_ids, curr_subgoal_idx
+            ].to(self._env.device)
 
     def _update_command(self):
         """Re-target the position command to the current root position and heading."""
@@ -419,9 +660,40 @@ class GoalCommand(GoalCommandBaseTerm):
         # heading_w is angle world x axis to robot base x axis
         self.heading_command_b[:] = wrap_to_pi(self.heading_command_w - self.robot.data.heading_w)
 
+        # update the distance to goal
+        self.distance_to_goal = torch.norm(self.robot.data.root_pos_w - self.pos_command_w, dim=1)
+
+        # update close distance to goal
+        self.closes_distance_to_goal = torch.min(self.closes_distance_to_goal, self.distance_to_goal)
+
+        # update the intermediate points command
+        if self.intermediate_points_command_w is not None:
+            if self.cfg.subgoal_update_mode == "constant":
+                self._update_subgoals(env_ids=self._all_indices, curr_position=self.robot.data.root_pos_w)
+            elif self.cfg.subgoal_update_mode == "progress":
+                env_subgoal_update = torch.linalg.norm(
+                    self.pos_command_w - self.intermediate_points_command_w[:, 0], dim=1
+                ) > torch.max(
+                    self.closes_distance_to_goal - self.cfg.subgoal_update_threshold,
+                    torch.zeros(self.num_envs, device=self.device),
+                )
+                if env_subgoal_update.any():
+                    self._update_subgoals(
+                        env_ids=env_subgoal_update, curr_position=self.robot.data.root_pos_w[env_subgoal_update]
+                    )
+
+            target_vec = self.intermediate_points_command_w - self.robot.data.root_pos_w[:, :3]
+            target_vec[..., 2] = 0.0  # ignore z component
+            self.intermediate_points_command_b[..., :3] = quat_apply_inverse(
+                yaw_quat(self.robot.data.root_quat_w), target_vec
+            )
+
     def _update_metrics(self):
         """Update metrics."""
         self.metrics["error_pos"] = torch.norm(self.pos_command_w - self.robot.data.root_pos_w[:, :3], dim=1)
+
+        if hasattr(self, "failed_path_buffer"):
+            self.metrics["success_rate_failed_paths"] = self.failed_path_buffer.success_rate
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         """Set the debug visualization for the command.
@@ -450,11 +722,20 @@ class GoalCommand(GoalCommandBaseTerm):
                 marker_cfg.markers["cylinder"].visual_material.diffuse_color = (0, 0, 1.0)
                 self.goal_heading_visualizer = VisualizationMarkers(marker_cfg)
                 self.goal_heading_visualizer.set_visibility(True)
+            if not hasattr(self, "intermediate_points_visualizer") and self.cfg.num_subgoals > 0:
+                marker_cfg = CUBOID_MARKER_CFG.copy()
+                marker_cfg.prim_path = "/Visuals/Command/intermediate_points"
+                marker_cfg.markers["cuboid"].size = (0.3, 0.3, 0.3)
+                marker_cfg.markers["cuboid"].visual_material.diffuse_color = (0.5, 1.0, 0.0)
+                self.intermediate_points_visualizer = VisualizationMarkers(marker_cfg)
+                self.intermediate_points_visualizer.set_visibility(True)
         else:
             if hasattr(self, "box_spawn_visualizer"):
                 self.box_spawn_visualizer.set_visibility(False)
             if hasattr(self, "heading_goal_visualizer"):
                 self.goal_heading_visualizer.set_visibility(False)
+            if hasattr(self, "intermediate_points_visualizer"):
+                self.intermediate_points_visualizer.set_visibility(False)
 
     def _debug_vis_callback(self, event, env_ids: Sequence[int] | None = None):
         """Callback function for the debug visualization."""
@@ -477,3 +758,7 @@ class GoalCommand(GoalCommandBaseTerm):
             orientations, torch.Tensor([0.5, 0, 0]).to(self.device).repeat(orientations.shape[0], 1)
         )
         self.goal_heading_visualizer.visualize(translations[env_ids], orientations[env_ids])
+
+        # intermediate points marker
+        if self.intermediate_points_command_w is not None and hasattr(self, "intermediate_points_visualizer"):
+            self.intermediate_points_visualizer.visualize(self.intermediate_points_command_w[env_ids].reshape(-1, 3))
