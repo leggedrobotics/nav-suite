@@ -1,4 +1,4 @@
-# Copyright (c) 2025, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2025-2026, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
@@ -27,15 +27,26 @@ class SensorDataSamplingCfg:
     terrain_analysis: TerrainAnalysisCfg | TerrainAnalysisSingletonCfg = TerrainAnalysisCfg(raycaster_sensor="camera_0")
     """Name of the camera object in the scene definition used for the terrain analysis."""
 
+    construct_graph: bool = True
+    """Whether to construct the terrain analysis graph after point sampling. Default is True.
+
+    The graph brings additional point and edge filtering which can be useful for data collection but will increase
+    the sampling time, especially for large sampling numbers. Furthermore, the z-angle is determined based on the point
+    neighbors which can be useful for image sampling. If set to False, the z-angle is randomly sampled between -pi and
+    pi."""
+
     sample_points: int = 10000
     """Number of random points to sample."""
 
     x_angle_range: tuple[float, float] = (-2.5, 2.5)
     y_angle_range: tuple[float, float] = (-2, 5)  # negative angle means in isaac convention: look down
-    """Range of the x and y angle of the camera (in degrees), will be randomly selected according to a uniform distribution"""
+    """Range of the x and y angle of the sensor (in degrees), will be randomly selected according to a uniform distribution"""
 
     height: float = 0.5
     """Height to use for the random points."""
+
+    height_randomization: tuple[float, float] | None = None
+    """Range of the height randomization to apply to the sampled points."""
 
     sliced_sampling: tuple[float, float] | None = None
     """Sliced sampling of the sample points. If None, no slicing is applied.

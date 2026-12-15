@@ -1,4 +1,4 @@
-# Copyright (c) 2025, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2025-2026, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
@@ -33,14 +33,59 @@ class TerrainAnalysisCfg:
     If None, the max height is defined by the wall height. This flag can be useful in a map with vary different heights
     (e.g. a city map) where all the building should be filtered out."""
 
+    robot_buffer_path: float | None = None
+    """Robot buffer used when sampling the points of the traversability graph.
+
+    Free space (to walls, drops and -- if a semantic cost mapping is given -- to high-cost areas) that has to
+    surround a point for it to become a node of the traversability graph. While navigating, the robot can pass
+    through narrow passages, so this buffer can be small to keep the graph dense and fully connected.
+
+    If None, ``robot_buffer_spawn`` is used, i.e. graph points and spawn points share the same clearance
+    requirement (legacy behavior)."""
+
     robot_buffer_spawn: float = 0.7
-    """Robot buffer for spawn location"""
+    """Robot buffer for spawn location.
+
+    Free space that has to surround a graph point for it to be eligible as a spawn (start) location. On spawn the
+    robot has to be able to stand up and turn in place, which requires more space than passing through. Applied as
+    an additional filter on the start points of the sampled paths, i.e. it does not remove any node from the graph
+    and therefore does not change the reachable goals. Should be ``>= robot_buffer_path``."""
 
     sample_points: int = 1000
     """Number of nodes in the tree"""
 
+    balanced_point_sampling: bool = False
+    """Whether to balanced point sampling per terrain. Default is False.
+
+    .. note::
+        Only used if the terrain generator has been used and terrain_origins are centered around the origin.
+        If False, the sample points are sampled from the entire terrain.
+    """
+
+    prune_close_points_threshold: float | None = 0.5
+    """Threshold for pruning close points.
+
+    If the distance between two points is less than this threshold, the point with the lower index is removed.
+    If None, no pruning is performed."""
+
     max_path_length: float = 10.0
     """Maximum distance from the start location to the goal location"""
+
+    connect_graph_components: bool = True
+    """Connect the graph components. Default is True.
+
+    If True, after the initial sampling and graph construction, the graph is checked for individual, unconnected
+    components. New points are sampled in the space between the vertices of the connected components and added to the
+    graph to connect the components."""
+
+    num_samples_between_components: int = 10
+    """Number of samples to generate between the vertices of the connected components."""
+
+    prune_edges_degree: int = 5
+    """Degree of the nodes to prune edges from."""
+
+    prune_edges_degree_ratio: float = 0.5
+    """Ratio of edges to prune from the nodes with degree greater than the prune_edges_degree."""
 
     door_filtering: bool = False
     """Account for doors when doing the height difference based edge filtering. Default is False.
@@ -80,11 +125,20 @@ class TerrainAnalysisCfg:
     If True, the height difference filter will only be applied if the two points are on different heights.
     This can lead to a speed up if the graph is large. If False, the height difference filter will be applied to all."""
 
+    viz_points: bool = False
+    """Visualize the points after sampling for a short amount of time (viz_duration render steps)."""
+
     viz_graph: bool = True
-    """Visualize the graph after the construction for a short amount of time."""
+    """Visualize the graph after the construction for a short amount of time (viz_duration render steps)."""
 
     viz_height_map: bool = True
     """Visualize the height map after the construction for a short amount of time."""
+
+    viz_spawn_points: bool = False
+    """Visualize the graph points that are eligible as robot spawn locations.
+
+    Draws every graph point for ``viz_duration`` render steps, colored green if it offers the required
+    ``robot_buffer_spawn`` clearance (i.e. the robot can be spawned there) and red otherwise."""
 
     viz_duration: int = 1000
     """Number of render steps of the visualization."""
@@ -162,6 +216,21 @@ class TerrainAnalysisCfg:
     If None, the height will be the robot height above the terrain. This should be used whenever the traversability graph is used to sample start and goal points for navigation.
     A randomization range can be useful when e.g. sampling viewpoints for environment reconstruction.
     """
+
+    # point filtering
+    point_filter_wall_closeness_discretization: int = 20
+    """Number of discretization points for the wall closeness filtering. Default is 20.
+
+    Will raycast around the robot height in steps 2pi / point_filter_wall_closeness_discretization."""
+
+    point_filter_wall_closeness_heights: tuple[float, ...] | None = None
+    """Heights above the local ground at which the horizontal wall closeness rays are cast. Default is None.
+
+    If None, a single ray plane at ``robot_height`` is used. A single plane is only sufficient when all obstacles
+    are continuous over the robot height. Obstacles assembled from thin horizontal members (e.g. the gate-style
+    fences, whose beams are a few centimeters thick and spaced further apart than that) are invisible to a single
+    plane that happens to fall into a gap, so multiple heights with a spacing on the order of the member thickness
+    are required to filter spawn points next to them."""
 
 
 @configclass

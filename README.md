@@ -60,6 +60,13 @@ This extension provides a comprehensive library of reusable MDP terms—usable i
 - **ConsecutiveGoalCommand:** Generates a sequence of terrain-aware goals, resampling as each is reached.
 - **FixGoalCommand:** Provides fixed goal positions.
 
+All goal commands can provide intermediate subgoals along the shortest path of the traversability graph.
+
+#### Actions
+
+- **NavigationSE2Action:** Executes SE(2) velocity commands with a pre-trained locomotion policy, with optional command
+  latency randomization and command smoothing.
+
 #### Reward Terms
 
 - **near_goal_stability:** Rewards stability and low velocity near the goal.
@@ -97,12 +104,12 @@ Visualizations of the trained policy in action with an example reward curve for 
 ## Installation
 
 1. Install IsaacLab following the [IsaacLab installation guide](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html).
-2. Clone this repo and install the extensions. Note that the nav_suite has been tested with ``IsaacLab v2.1.1``  (last checked commit 19b24c7). We try to be in sync with the latest IsaacLab version, but minor issues can occur. \
-  NOTE: Please use an IsaacLab version where [PR77](https://github.com/leggedrobotics/IsaacLab-Internal/pull/77) have been merged, they contain changes necessary to run the scripts successfully.
+2. Clone this repo and install the extensions. Note that the nav_suite has been tested with ``IsaacLab v2.1.1``. We try to be in sync with the latest IsaacLab version, but minor issues can occur. \
+  NOTE: Multi-mesh ray casting (e.g. `nav_tasks.mdp.add_individual_terrain_meshes_to_raycaster`) needs an IsaacLab version that provides `MultiMeshRayCaster`. All other parts fall back to the single-mesh `RayCaster` of IsaacLab v2.1.1.
 
 ```bash
 git clone git@github.com:isaac-sim/IsaacLab.git
-git clone git@github.com:leggedrobotics/isaac-nav-suite.git
+git clone git@github.com:leggedrobotics/nav-suite.git
 cd <path-to-your-isaaclab-repo>
 git checkout v2.1.1
 
@@ -125,7 +132,7 @@ git lfs pull
 
   ```bash
   cd <path-to-your-isaaclab-repo>
-  git submodule add git@github.com:leggedrobotics/isaac-nav-suite.git
+  git submodule add git@github.com:leggedrobotics/nav-suite.git
   git submodule update --init --recursive
   ```
 
@@ -133,8 +140,8 @@ git lfs pull
 
   ```bash
   cd <path-to-your-isaaclab-repo>/source
-  ln -s ../../isaac-nav-suite/exts/nav_suite .
-  ln -s ../../isaac-nav-suite/exts/nav_tasks .
+  ln -s ../../nav-suite/exts/nav_suite .
+  ln -s ../../nav-suite/exts/nav_tasks .
   ```
 
 4. Bin the extension into your docker container to reflect changes inside the docker on your host. To do so add the
@@ -142,8 +149,8 @@ git lfs pull
 
     ```yaml
     - type: bind
-      source: ../isaac-nav-suite
-      target: ${DOCKER_ISAACLAB_PATH}/isaac-nav-suite
+      source: ../nav-suite
+      target: ${DOCKER_ISAACLAB_PATH}/nav-suite
     ```
 
 4. Rebuild your docker image to install the additional extensions and let the bind take effect.

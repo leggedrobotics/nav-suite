@@ -1,4 +1,4 @@
-# Copyright (c) 2025, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2025-2026, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
@@ -98,6 +98,7 @@ def modify_goal_distance_in_steps(
     min_path_length_range: tuple[float, float],
     max_path_length_range: tuple[float, float],
     step_range: tuple[int, int],
+    goal_cmd_name: str = "goal_command",
 ):
     """Curriculum that increases the goal distance in small steps.
 
@@ -108,30 +109,104 @@ def modify_goal_distance_in_steps(
         min_path_length_range: The range of the minimum path length.
         max_path_length_range: The range of the maximum path length.
         step_range: The range of the steps where the curriculum term is active.
+        goal_cmd_name: The name of the goal command generator.
 
     Returns:
         The average goal distance.
     """
     # extract the used quantities (to enable type-hinting)
-    goal_cmd_generator: GoalCommand = env.command_manager.get_term("goal_command")
-
-    # compute the new configuration
-    # NOTE: env.common_step_counter = learning_iterations * num_steps_per_env
-    # FIXME: not sure if this is correct
-    min_path_length = lin_interp(*step_range, *min_path_length_range, env.common_step_counter)
-    max_path_length = lin_interp(*step_range, *max_path_length_range, env.common_step_counter)
+    goal_cmd_generator: GoalCommand = env.command_manager.get_term(goal_cmd_name)
 
     # Resample trajectories if the number of steps is exceeded
-    if (
-        env.common_step_counter > goal_cmd_generator.last_update_config_env_step + update_rate_steps
-        or env.common_step_counter == 0
-    ):
-        goal_cmd_generator.update_trajectory_config(
-            max_path_length=max_path_length,
-            min_path_length=min_path_length,
-        )
+    if env.common_step_counter > goal_cmd_generator.last_update_config_env_step + update_rate_steps:
+        # compute the new configuration
+        # NOTE: env.common_step_counter = learning_iterations * num_steps_per_env
+        min_path_length = lin_interp(*step_range, *min_path_length_range, env.common_step_counter)
+        max_path_length = lin_interp(*step_range, *max_path_length_range, env.common_step_counter)
+        goal_cmd_generator.update_trajectory_config(max_path_length=max_path_length, min_path_length=min_path_length)
+
     # Return average trajectory length
     return goal_cmd_generator.paths[..., -1].mean()
+
+
+def modify_path_buffer_in_steps(
+    env: ManagerBasedRLEnv,
+    env_ids: Sequence[int],
+    buffer_range: tuple[float, float],
+    step_range: tuple[int, int],
+    update_rate_steps: float,
+    goal_cmd_name: str = "goal_command",
+):
+    """Curriculum that shrinks the traversability-graph clearance (``robot_buffer_path``).
+
+    Starting the graph at a wide clearance and narrowing it makes the *goals* progressively tighter:
+    a large buffer only admits points with a lot of free space around them, a small one also admits
+    points wedged into narrow gaps. Training runs that started at a small buffer were observed to
+    collapse into a standstill -- the policy never reaches a first goal before the action noise has
+    annealed away -- so the curriculum is a way to end up with the denser small-buffer graph while
+    keeping the fragile early phase easy.
+
+    Unlike :func:`modify_goal_distance_in_steps`, this cannot be served by re-sampling: the buffer
+    is consumed when the graph is *built*. Each curriculum step therefore rebuilds the graph via
+    :meth:`~nav_suite.terrain_analysis.TerrainAnalysis.set_robot_buffer_path` (~8-30 s) and then
+    re-samples the start-goal pairs, because the old paths index nodes that no longer exist. Set
+    ``update_rate_steps`` accordingly -- a few hundred iterations, not a few.
+
+    Disabled (and free) when ``buffer_range[0] == buffer_range[1]``, so the term can sit in a config
+    permanently and be switched on per-run with a hydra override.
+
+    Args:
+        env: The learning environment.
+        env_ids: Not used since all environments are affected.
+        buffer_range: ``(start, end)`` clearance in metres, e.g. ``(0.6, 0.4)``.
+        step_range: The env-step range over which the buffer is interpolated. Note
+            ``env.common_step_counter = learning_iterations * num_steps_per_env``.
+        update_rate_steps: Minimum number of env steps between two rebuilds.
+        goal_cmd_name: The name of the goal command generator.
+
+    Returns:
+        The clearance currently in use.
+    """
+    goal_cmd_generator: GoalCommand = env.command_manager.get_term(goal_cmd_name)
+    # NOTE: ``analysis`` is a property, not a method -- calling it would call the TerrainAnalysis.
+    analysis = goal_cmd_generator.analysis
+    current = analysis.robot_buffer_path
+
+    # disabled -- never rebuild
+    if buffer_range[0] == buffer_range[1]:
+        return current
+    # before the curriculum starts
+    if env.common_step_counter < step_range[0]:
+        return current
+    # rate limit: rebuilding is expensive. Tracked on its own attribute rather than the
+    # ``last_update_config_env_step`` used by modify_goal_distance_in_steps, so the two curricula
+    # do not suppress each other when both are active.
+    last_update = getattr(goal_cmd_generator, "_last_path_buffer_update_step", None)
+    if last_update is not None and env.common_step_counter < last_update + update_rate_steps:
+        return current
+
+    target = lin_interp(*step_range, *buffer_range, env.common_step_counter)
+    # nothing to do if the interpolation has not moved the buffer materially
+    if abs(target - current) < 1e-6:
+        goal_cmd_generator._last_path_buffer_update_step = env.common_step_counter
+        return current
+
+    # Rebuild the graph at the new clearance, then refresh everything that indexes into it. The two
+    # command families do this differently: GoalCommand pre-samples a ``paths`` buffer, whereas
+    # ConsecutiveGoalCommand samples goals per reset but caches a kd-tree over the node positions.
+    # Skipping either leaves stale indices pointing into a graph that no longer exists.
+    analysis.set_robot_buffer_path(target)
+    if hasattr(goal_cmd_generator, "on_graph_rebuilt"):
+        goal_cmd_generator.on_graph_rebuilt()
+    elif hasattr(goal_cmd_generator, "sample_trajectories"):
+        goal_cmd_generator.sample_trajectories()
+    else:
+        raise AttributeError(
+            f"'{type(goal_cmd_generator).__name__}' exposes neither 'on_graph_rebuilt' nor"
+            " 'sample_trajectories', so its graph-derived state cannot be refreshed after a rebuild."
+        )
+    goal_cmd_generator._last_path_buffer_update_step = env.common_step_counter
+    return target
 
 
 def modify_heading_randomization_linearly(

@@ -1,4 +1,4 @@
-# Copyright (c) 2025, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2025-2026, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
@@ -399,6 +399,15 @@ class NavTerrainImporter(TerrainImporter):
                 self.cfg.prim_path + f"/{name}_{curr_mesh_descriptor}".replace(".", "_"): curr_mesh_descriptor
                 for curr_mesh_descriptor in mesh.keys()
             }
+
+        # combine all risk terrain meshes into a single mesh for PhysX, for the mesh raycaster they stay separate
+        if self.cfg.single_physx_mesh:
+            self.individual_terrain_meshes = {
+                self.cfg.prim_path: dict(zip(self.mesh_descriptors.keys(), mesh.values()))
+            }
+            mesh = {None: trimesh.util.concatenate(list(mesh.values()))}
+        else:
+            self.individual_terrain_meshes = None
 
         for idx, (curr_mesh_descriptor, curr_mesh) in enumerate(mesh.items()):
             # create prim path for the terrain

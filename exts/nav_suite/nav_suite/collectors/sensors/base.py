@@ -1,4 +1,4 @@
-# Copyright (c) 2025, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2025-2026, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
@@ -13,6 +13,19 @@ from isaaclab.scene import InteractiveScene
 
 if TYPE_CHECKING:
     from .base_cfg import SensorBaseCfg
+
+
+class ManagerBasedEnvDummy:
+    def __init__(self, scene: InteractiveScene):
+        self.scene = scene
+
+    @property
+    def num_envs(self):
+        return self.scene.num_envs
+
+    @property
+    def device(self):
+        return self.scene.device
 
 
 class SensorBase(ABC):

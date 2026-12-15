@@ -11,4 +11,7 @@ jobs:
     steps:
     - uses: actions/checkout@v3
     - uses: actions/setup-python@v3
+      with:
+        # pinned: the runner default moved to Python 3.15, where the flake8 plugins (flake8-return) and pyupgrade crash
+        python-version: "3.12"
     - uses: pre-commit/action@v3.0.0

@@ -1,4 +1,4 @@
-# Copyright (c) 2025, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2025-2026, The Nav-Suite Project Developers (https://github.com/leggedrobotics/nav-suite/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: Apache-2.0
@@ -80,4 +80,22 @@ class NavigationSE2ActionCfg(ActionTermCfg):
 
     .. note::
         Momentum is applied after scaling and offset. If a list is provided, it must be of the same length as the number of action dimensions.
+    """
+
+    use_cmd_vel_ema: bool = False
+    """Whether to apply exponential moving average smoothing to the processed navigation commands. Default is False."""
+
+    command_latency_range_s: tuple[float, float] = (0.0, 0.0)
+    """(min, max) command latency in seconds, sampled uniformly per episode. Models the sim-to-real
+    transport/actuation delay between the high-level policy emitting the SE(2) velocity command and the
+    robot realizing it: the processed command is buffered and a delayed copy is handed to the low-level
+    policy. The delay is applied at the low-level locomotion rate (quantized to low-level steps, finer
+    than the high-level planner step, so it is not restricted to a multiple of the planner period and
+    the command can switch partway through a planner step). Default ``(0.0, 0.0)`` disables the delay
+    (no-op). Applied per-episode as domain randomization so the policy is robust across the range.
+
+    .. note::
+        Reference: on B2W hardware (Katzensee 20260617 deployment) this latency was measured from the
+        recorded bag as ~0.23-0.25 s (cross-correlation of the commanded nav velocity against the
+        measured base yaw-rate, r=0.91), i.e. ~1.25 high-level steps at 5 Hz.
     """

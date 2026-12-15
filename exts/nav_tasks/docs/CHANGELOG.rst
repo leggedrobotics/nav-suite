@@ -1,6 +1,51 @@
 Changelog
 ---------
 
+0.4.0 (2026-12-15)
+~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+- Added subgoals to :class:`nav_tasks.mdp.GoalCommand`, :class:`nav_tasks.mdp.ConsecutiveGoalCommand` and
+  :class:`nav_tasks.mdp.FixGoalCommand` (``num_subgoals``, ``subgoal_distances``, ``subgoal_update_mode``,
+  ``subgoal_update_threshold``), including tracking of the full intermediate path (``track_full_subgoals_path``).
+- Added resampling of failed paths to :class:`nav_tasks.mdp.GoalCommand` (``failed_path_resampling_ratio``).
+- Added the curriculum term :func:`nav_tasks.mdp.modify_path_buffer_in_steps` that narrows the clearance of the
+  traversability graph during training.
+- Added sub-terrain and column-wise goal sampling (``subterrain_sampling``, ``level_axes``) and a minimum distance to
+  the previous spawn (``distance_to_prev_spawn``) to the goal commands.
+- Added heading visualization to the goal commands (``vis_heading``, ``vis_heading_height``).
+- Added command latency domain randomization (``command_latency_range_s``), optional EMA smoothing of the commands
+  (``use_cmd_vel_ema``) and ``get_state`` / ``set_state`` to :class:`nav_tasks.mdp.NavigationSE2Action`.
+- Added the options ``reset_only_terminated`` and ``deterministic`` to :func:`nav_tasks.mdp.reset_robot_position`.
+- Added the pre-startup event :func:`nav_tasks.mdp.add_individual_terrain_meshes_to_raycaster`. It needs an Isaac Lab
+  version with ``MultiMeshRayCaster``.
+- Added ``clip_range`` to :func:`nav_tasks.mdp.camera_image`.
+- Added the foot scan ray pattern :class:`nav_tasks.sensors.FootScanPatternCfg`.
+- Added the rolling buffers :class:`nav_tasks.utils.buffer.RollingBuffer` and
+  :class:`nav_tasks.utils.buffer.SamplesRollingBuffer` and the helpers :func:`nav_tasks.utils.maths.row_hash` and
+  :func:`nav_tasks.utils.maths.vec_to_quat`.
+
+Changed
+^^^^^^^
+
+- Renamed ``reset_pos_term_name`` of :class:`nav_tasks.mdp.GoalCommandCfg` to ``reset_term_names``. It now accepts a
+  list of event terms.
+- The terrain analysis of :class:`nav_tasks.mdp.FixGoalCommand` is optional.
+
+Fixed
+^^^^^
+
+- Fixed the sub-terrain index in the goal command assignment and the robot spawn positions of
+  :class:`nav_tasks.mdp.ConsecutiveGoalCommand` after terminations.
+- :class:`nav_tasks.mdp.FixGoalCommand` restarts its sample only on the initial reset.
+- Fixed the debug visualization of the goal line.
+- :mod:`nav_tasks.mdp` imports on Isaac Lab versions without ``MultiMeshRayCaster`` (e.g. v2.1.1).
+- :class:`nav_tasks.mdp.GoalCommand` initializes and resets the closest distance to the goal, which its command
+  update uses.
+
+
 0.3.12 (2025-08-23)
 ~~~~~~~~~~~~~~~~~~
 
