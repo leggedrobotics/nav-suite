@@ -2,6 +2,52 @@ Changelog
 ---------
 
 
+0.3.0 (2026-12-15)
+~~~~~~~~~~~~~~~~~~
+
+Added
+^^^^^
+
+- Added :attr:`nav_suite.terrains.NavTerrainImporterCfg.single_physx_mesh` to merge all terrain meshes into a single
+  PhysX mesh. The individual meshes stay available in ``individual_terrain_meshes`` for multi-mesh ray casting.
+- Added graph pruning and repair options to :class:`nav_suite.terrain_analysis.TerrainAnalysisCfg`:
+  ``prune_close_points_threshold``, ``connect_graph_components``, ``num_samples_between_components``,
+  ``prune_edges_degree`` and ``prune_edges_degree_ratio``.
+- Added a separate graph clearance ``robot_buffer_path`` next to the spawn clearance ``robot_buffer_spawn``, the
+  spawn clearance mask :attr:`nav_suite.terrain_analysis.TerrainAnalysis.spawn_valid_mask` and its fallback
+  :attr:`nav_suite.terrain_analysis.TerrainAnalysis.spawn_valid_fallback`.
+- Added drop and multi-height wall closeness point filters (``point_filter_wall_closeness_heights``), a free-space
+  filter, a direction-based edge filter and balanced point sampling per sub-terrain (``balanced_point_sampling``) to
+  :class:`nav_suite.terrain_analysis.TerrainAnalysis`.
+- Added :meth:`nav_suite.terrain_analysis.TerrainAnalysis.compute_intermediate_points`,
+  :meth:`nav_suite.terrain_analysis.TerrainAnalysis.compute_point_terrain_idxs` and a cached graph KD-tree
+  (:meth:`nav_suite.terrain_analysis.TerrainAnalysis.graph_kdtree`) for :meth:`shortest_path_lengths`.
+- Added the visualization options ``viz_points`` and ``viz_spawn_points`` to
+  :class:`nav_suite.terrain_analysis.TerrainAnalysisCfg`.
+- Added ``construct_graph`` and ``height_randomization`` to :class:`nav_suite.collectors.SensorDataSamplingCfg`.
+- Added sampling of observation terms (``obs_term_cfg``, ``obs_term_camera_name``), a float depth format
+  (``depth_format``), ``filename_prefix``, ``apply_original_offset`` and ``save_depth_npy`` to
+  :class:`nav_suite.collectors.sensors.CameraSensorCfg`.
+- Exposed :class:`nav_suite.collectors.sensors.ManagerBasedEnvDummy` to use the sensor collectors without a full
+  environment.
+
+Changed
+^^^^^^^
+
+- :meth:`nav_suite.terrain_analysis.TerrainAnalysis.analyse` can skip the graph construction for faster point sampling
+  of large point sets.
+- :meth:`nav_suite.collectors.TrajectorySampling.sample_paths` and
+  :meth:`nav_suite.collectors.TrajectorySampling.sample_paths_by_terrain` can return the intermediate points of the
+  paths. Sampling by terrain supports column levels (``level_axes``).
+
+Fixed
+^^^^^
+
+- Fixed the spawn height of sampled points to include the robot spawn buffer.
+- Fixed the semantic-cost mask hook of :class:`nav_suite.terrain_analysis.TerrainAnalysis` so that subclasses can
+  override it.
+
+
 0.2.5 (2025-08-13)
 ~~~~~~~~~~~~~~~~~~
 
